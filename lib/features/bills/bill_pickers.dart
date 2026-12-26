@@ -25,15 +25,20 @@ bool smartSearchMatch(List<String?> fields, String rawQuery) {
   final queryCompact = _compact(trimmed);
   if (queryCompact.isEmpty) return true;
 
-  final combinedCompact = _compact(fields.whereType<String>().join(' '));
-  if (combinedCompact.contains(queryCompact)) return true;
+  final compactFields = fields
+      .whereType<String>()
+      .map(_compact)
+      .where((f) => f.isNotEmpty)
+      .toList();
+  if (compactFields.any((f) => f.contains(queryCompact))) return true;
 
   final tokens = trimmed
       .split(RegExp(r'\s+'))
       .map(_compact)
       .where((t) => t.isNotEmpty)
       .toList();
-  return tokens.length > 1 && tokens.every(combinedCompact.contains);
+  return tokens.length > 1 &&
+      tokens.every((t) => compactFields.any((f) => f.contains(t)));
 }
 
 /// Lower score ranks higher:
@@ -113,8 +118,12 @@ class PartyPickerSheet extends StatefulWidget {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
         ),
-        builder: (_) =>
-            FractionallySizedBox(heightFactor: 0.88, child: content),
+        builder: (sheetCtx) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
+          ),
+          child: FractionallySizedBox(heightFactor: 0.88, child: content),
+        ),
       );
     }
 
@@ -141,17 +150,32 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
   late final FocusNode _searchFocus = FocusNode(onKeyEvent: _handleSearchKey);
 
   bool _loading = true;
+  bool _openingForm = false;
+  bool _closing = false;
   String? _error;
   List<Party> _parties = [];
   int _activeIndex = 0;
+  int _loadSeq = 0;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(notifyStart: false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _searchFocus.requestFocus();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant PartyPickerSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.company.id != widget.company.id) {
+      _parties = [];
+      _activeIndex = 0;
+      _loading = true;
+      _error = null;
+      _load(notifyStart: false);
+    }
   }
 
   @override
@@ -162,17 +186,31 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
     super.dispose();
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  void _close([Party? selected]) {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.pop(context, selected);
+  }
+
+  Future<void> _load({bool notifyStart = true}) async {
+    final seq = ++_loadSeq;
+    final companyId = widget.company.id;
+
+    if (notifyStart && mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+
     try {
       final rows = await Supabase.instance.client
           .from('parties')
           .select()
+          .eq('company_id', companyId)
           .order('name');
-      if (!mounted) return;
+
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _parties = (rows as List)
             .map((e) => Party.fromJson(Map<String, dynamic>.from(e as Map)))
@@ -180,8 +218,16 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
         _activeIndex = 0;
         _loading = false;
       });
+    } on PostgrestException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _error = e.code == '42703'
+            ? 'Missing company_id column on parties table. Run the Supabase SQL migration first.'
+            : e.message;
+        _loading = false;
+      });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = e.toString();
         _loading = false;
@@ -222,7 +268,7 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
     final items = _filtered;
 
     if (key == LogicalKeyboardKey.escape && event is KeyDownEvent) {
-      Navigator.pop(context);
+      _close();
       return KeyEventResult.handled;
     }
 
@@ -267,7 +313,7 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
             key == LogicalKeyboardKey.numpadEnter) &&
         event is KeyDownEvent) {
       final safeIdx = _activeIndex.clamp(0, items.length - 1);
-      Navigator.pop(context, items[safeIdx]);
+      _close(items[safeIdx]);
       return KeyEventResult.handled;
     }
 
@@ -275,13 +321,19 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
   }
 
   Future<void> _addParty() async {
-    final res = await PartyFormSheet.show(
-      context,
-      company: widget.company,
-      fy: widget.fy,
-    );
-    if (res == null || !mounted) return;
-    Navigator.pop(context, res.party);
+    if (_openingForm || _closing) return;
+    _openingForm = true;
+    try {
+      final res = await PartyFormSheet.show(
+        context,
+        company: widget.company,
+        fy: widget.fy,
+      );
+      if (res == null || !mounted) return;
+      _close(res.party);
+    } finally {
+      _openingForm = false;
+    }
   }
 
   @override
@@ -299,12 +351,24 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  widget.invoiceType == 'sale'
-                      ? 'Select Buyer'
-                      : 'Select Supplier',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w800),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.invoiceType == 'sale'
+                          ? 'Select Buyer'
+                          : 'Select Supplier',
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                    Text(
+                      widget.company.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
                 ),
               ),
               TextButton.icon(
@@ -313,7 +377,7 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
                 label: const Text('New Party'),
               ),
               IconButton(
-                onPressed: () => Navigator.pop(context),
+                onPressed: _close,
                 icon: const Icon(Icons.close, size: 20),
               ),
             ],
@@ -394,7 +458,8 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
                         }
                       },
                       child: GestureDetector(
-                        onTap: () => Navigator.pop(context, p),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _close(p),
                         child: Container(
                           decoration: BoxDecoration(
                             color: isActive
@@ -494,10 +559,15 @@ class _PartyPickerSheetState extends State<PartyPickerSheet> {
 // PRODUCT PICKER
 // ─────────────────────────────────────────────────────────────────────────────
 class ProductPickerSheet extends StatefulWidget {
-  const ProductPickerSheet({super.key});
+  final Company company;
 
-  static Future<Product?> show(BuildContext context) {
-    const content = ProductPickerSheet();
+  const ProductPickerSheet({super.key, required this.company});
+
+  static Future<Product?> show(
+    BuildContext context, {
+    required Company company,
+  }) {
+    final content = ProductPickerSheet(company: company);
 
     if (Responsive.isCompact(context)) {
       return showModalBottomSheet<Product>(
@@ -507,8 +577,12 @@ class ProductPickerSheet extends StatefulWidget {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
         ),
-        builder: (_) =>
-            const FractionallySizedBox(heightFactor: 0.85, child: content),
+        builder: (sheetCtx) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
+          ),
+          child: FractionallySizedBox(heightFactor: 0.85, child: content),
+        ),
       );
     }
 
@@ -535,17 +609,32 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
   late final FocusNode _searchFocus = FocusNode(onKeyEvent: _handleSearchKey);
 
   bool _loading = true;
+  bool _openingForm = false;
+  bool _closing = false;
   String? _error;
   List<Product> _products = [];
   int _activeIndex = 0;
+  int _loadSeq = 0;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(notifyStart: false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _searchFocus.requestFocus();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant ProductPickerSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.company.id != widget.company.id) {
+      _products = [];
+      _activeIndex = 0;
+      _loading = true;
+      _error = null;
+      _load(notifyStart: false);
+    }
   }
 
   @override
@@ -556,17 +645,31 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
     super.dispose();
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  void _close([Product? selected]) {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.pop(context, selected);
+  }
+
+  Future<void> _load({bool notifyStart = true}) async {
+    final seq = ++_loadSeq;
+    final companyId = widget.company.id;
+
+    if (notifyStart && mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+
     try {
       final rows = await Supabase.instance.client
           .from('products')
           .select()
+          .eq('company_id', companyId)
           .order('name');
-      if (!mounted) return;
+
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _products = (rows as List)
             .map((e) => Product.fromJson(Map<String, dynamic>.from(e as Map)))
@@ -574,8 +677,16 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
         _activeIndex = 0;
         _loading = false;
       });
+    } on PostgrestException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _error = e.code == '42703'
+            ? 'Missing company_id column on products table. Run the Supabase SQL migration first.'
+            : e.message;
+        _loading = false;
+      });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = e.toString();
         _loading = false;
@@ -608,7 +719,7 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
     final items = _filtered;
 
     if (key == LogicalKeyboardKey.escape && event is KeyDownEvent) {
-      Navigator.pop(context);
+      _close();
       return KeyEventResult.handled;
     }
 
@@ -653,7 +764,7 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
             key == LogicalKeyboardKey.numpadEnter) &&
         event is KeyDownEvent) {
       final safeIdx = _activeIndex.clamp(0, items.length - 1);
-      Navigator.pop(context, items[safeIdx]);
+      _close(items[safeIdx]);
       return KeyEventResult.handled;
     }
 
@@ -661,9 +772,18 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
   }
 
   Future<void> _addProduct() async {
-    final created = await ProductFormSheet.show(context);
-    if (created == null || !mounted) return;
-    Navigator.pop(context, created);
+    if (_openingForm || _closing) return;
+    _openingForm = true;
+    try {
+      final created = await ProductFormSheet.show(
+        context,
+        company: widget.company,
+      );
+      if (created == null || !mounted) return;
+      _close(created);
+    } finally {
+      _openingForm = false;
+    }
   }
 
   @override
@@ -681,10 +801,22 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  'Select Product',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w800),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Select Product',
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                    Text(
+                      widget.company.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
                 ),
               ),
               TextButton.icon(
@@ -693,7 +825,7 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
                 label: const Text('New Product'),
               ),
               IconButton(
-                onPressed: () => Navigator.pop(context),
+                onPressed: _close,
                 icon: const Icon(Icons.close, size: 20),
               ),
             ],
@@ -773,7 +905,8 @@ class _ProductPickerSheetState extends State<ProductPickerSheet> {
                         }
                       },
                       child: GestureDetector(
-                        onTap: () => Navigator.pop(context, p),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _close(p),
                         child: Container(
                           decoration: BoxDecoration(
                             color: isActive
@@ -928,6 +1061,7 @@ class LineItemSheet extends StatefulWidget {
 
 class _LineItemSheetState extends State<LineItemSheet> {
   final _formKey = GlobalKey<FormState>();
+  bool _closing = false;
 
   late final _nameCtrl = TextEditingController(
     text: widget.existing?.productNameSnap ?? widget.product?.name ?? '',
@@ -983,8 +1117,7 @@ class _LineItemSheetState extends State<LineItemSheet> {
   ];
 
   FocusNode _makeFocus({TextEditingController? selectAllCtrl}) {
-    late final FocusNode node;
-    node = FocusNode(onKeyEvent: (n, event) => _handleFieldKey(node, event));
+    final node = FocusNode(onKeyEvent: _handleFieldKey);
     if (selectAllCtrl != null) {
       node.addListener(() {
         if (node.hasFocus) {
@@ -1010,7 +1143,7 @@ class _LineItemSheetState extends State<LineItemSheet> {
     final idx = nodes.indexOf(current);
 
     if (key == LogicalKeyboardKey.escape) {
-      Navigator.pop(context);
+      _cancel();
       return KeyEventResult.handled;
     }
 
@@ -1082,18 +1215,24 @@ class _LineItemSheetState extends State<LineItemSheet> {
     super.dispose();
   }
 
+  void _cancel() {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.pop(context);
+  }
+
   InvoiceItem _buildPreview() {
     final qty = double.tryParse(_qtyCtrl.text.trim()) ?? 0;
     final rate = double.tryParse(_rateCtrl.text.trim()) ?? 0;
     final disc = double.tryParse(_discCtrl.text.trim()) ?? 0;
-    final gst = double.tryParse(_gstCtrl.text.trim()) ?? 18;
+    final gst = _isBos ? 0.0 : (double.tryParse(_gstCtrl.text.trim()) ?? 0.0);
 
     return InvoiceMath.computeItem(
       id: widget.existing?.id,
       invoiceId: widget.existing?.invoiceId,
       productId: widget.existing?.productId ?? widget.product?.id,
       srNo: widget.existing?.srNo ?? 1,
-      productNameSnap: _nameCtrl.text,
+      productNameSnap: _nameCtrl.text.trim(),
       hsnSnap: AppFormat.nullIfBlank(_hsnCtrl.text),
       unitSnap: AppFormat.nullIfBlank(_unitCtrl.text)?.toUpperCase(),
       qty: qty,
@@ -1106,7 +1245,8 @@ class _LineItemSheetState extends State<LineItemSheet> {
   }
 
   void _confirm() {
-    if (!_formKey.currentState!.validate()) return;
+    if (_closing || !_formKey.currentState!.validate()) return;
+    _closing = true;
     Navigator.pop(context, _buildPreview());
   }
 
@@ -1124,11 +1264,8 @@ class _LineItemSheetState extends State<LineItemSheet> {
           control: true,
           includeRepeats: false,
         ): _confirm,
-        const SingleActivator(
-          LogicalKeyboardKey.escape,
-          includeRepeats: false,
-        ): () =>
-            Navigator.pop(context),
+        const SingleActivator(LogicalKeyboardKey.escape, includeRepeats: false):
+            _cancel,
       },
       child: Padding(
         padding: EdgeInsets.only(bottom: bottomInset),
@@ -1147,7 +1284,7 @@ class _LineItemSheetState extends State<LineItemSheet> {
                     ),
                   ),
                   IconButton(
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: _cancel,
                     icon: const Icon(Icons.close, size: 20),
                   ),
                 ],
@@ -1293,6 +1430,17 @@ class _LineItemSheetState extends State<LineItemSheet> {
                               labelText: _isBos ? 'GST' : 'GST %',
                               suffixText: _isBos ? null : '%',
                             ),
+                            validator: _isBos
+                                ? null
+                                : (v) {
+                                    final t = (v ?? '').trim();
+                                    if (t.isEmpty) return '0–100';
+                                    final n = double.tryParse(t);
+                                    if (n == null || n < 0 || n > 100) {
+                                      return '0–100';
+                                    }
+                                    return null;
+                                  },
                           ),
                         ),
                       ],
@@ -1301,6 +1449,7 @@ class _LineItemSheetState extends State<LineItemSheet> {
                       const SizedBox(height: 8),
                       Wrap(
                         spacing: 6,
+                        runSpacing: 6,
                         children: [0, 5, 12, 18, 28].map((r) {
                           return ChoiceChip(
                             label: Text('$r%'),
@@ -1395,10 +1544,7 @@ class _LineItemSheetState extends State<LineItemSheet> {
                     )
                   else
                     const Spacer(),
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Cancel'),
-                  ),
+                  TextButton(onPressed: _cancel, child: const Text('Cancel')),
                   const SizedBox(width: 8),
                   FilledButton(
                     onPressed: _confirm,

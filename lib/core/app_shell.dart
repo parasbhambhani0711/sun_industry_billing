@@ -30,10 +30,23 @@ class _AppShellState extends State<AppShell> {
   int _selectedIndex = 0;
   late String _selectedFyId = widget.initialFy.id;
 
-  FinancialYear get _activeFy => widget.financialYears.firstWhere(
-    (f) => f.id == _selectedFyId,
-    orElse: () => widget.financialYears.first,
-  );
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final stillValid = widget.financialYears.any((f) => f.id == _selectedFyId);
+    if (!stillValid || oldWidget.company.id != widget.company.id) {
+      _selectedFyId = widget.initialFy.id;
+    }
+  }
+
+  FinancialYear get _activeFy {
+    for (final fy in widget.financialYears) {
+      if (fy.id == _selectedFyId) return fy;
+    }
+    return widget.financialYears.isNotEmpty
+        ? widget.financialYears.first
+        : widget.initialFy;
+  }
 
   static const _navItems = <({String label, IconData icon})>[
     (label: 'Sales', icon: Icons.receipt_long),
@@ -56,32 +69,42 @@ class _AppShellState extends State<AppShell> {
     final isExpanded = size == ScreenSize.expanded;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final scheme = Theme.of(context).colorScheme;
+    final activeFy = _activeFy;
+    final dropdownYears = widget.financialYears.isNotEmpty
+        ? widget.financialYears
+        : [activeFy];
+    final dropdownValue = dropdownYears.any((f) => f.id == activeFy.id)
+        ? activeFy.id
+        : dropdownYears.first.id;
 
     final content = IndexedStack(
       index: _selectedIndex,
       children: [
         BillsListScreen(
-          key: ValueKey('sales_${widget.company.id}_${_activeFy.id}'),
+          key: ValueKey('sales_${widget.company.id}_${activeFy.id}'),
           company: widget.company,
-          fy: _activeFy,
+          fy: activeFy,
           invoiceType: 'sale',
         ),
         BillsListScreen(
-          key: ValueKey('purchase_${widget.company.id}_${_activeFy.id}'),
+          key: ValueKey('purchase_${widget.company.id}_${activeFy.id}'),
           company: widget.company,
-          fy: _activeFy,
+          fy: activeFy,
           invoiceType: 'purchase',
         ),
         PartiesScreen(
-          key: ValueKey('parties_${widget.company.id}_${_activeFy.id}'),
+          key: ValueKey('parties_${widget.company.id}_${activeFy.id}'),
           company: widget.company,
-          fy: _activeFy,
+          fy: activeFy,
         ),
-        const ProductsScreen(),
-        LedgerScreen(
-          key: ValueKey('ledger_${widget.company.id}_${_activeFy.id}'),
+        ProductsScreen(
+          key: ValueKey('products_${widget.company.id}'),
           company: widget.company,
-          fy: _activeFy,
+        ),
+        LedgerScreen(
+          key: ValueKey('ledger_${widget.company.id}_${activeFy.id}'),
+          company: widget.company,
+          fy: activeFy,
         ),
       ],
     );
@@ -89,7 +112,7 @@ class _AppShellState extends State<AppShell> {
     final fySelector = Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
       decoration: BoxDecoration(
-        color: _activeFy.isTest
+        color: activeFy.isTest
             ? scheme.primaryContainer
             : scheme.surfaceContainer,
         borderRadius: BorderRadius.circular(10),
@@ -97,15 +120,17 @@ class _AppShellState extends State<AppShell> {
       ),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<String>(
-          value: _selectedFyId,
+          value: dropdownValue,
           isDense: true,
           borderRadius: BorderRadius.circular(10),
-          items: widget.financialYears
+          items: dropdownYears
               .map(
                 (fy) => DropdownMenuItem<String>(
                   value: fy.id,
                   child: Text(
-                    fy.isTest ? 'TEST (Sandbox)' : 'FY ${fy.label}',
+                    fy.isTest
+                        ? (isCompact ? 'TEST' : 'TEST (Sandbox)')
+                        : 'FY ${fy.label}',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
@@ -175,7 +200,7 @@ class _AppShellState extends State<AppShell> {
       ),
       body: Column(
         children: [
-          if (_activeFy.isTest)
+          if (activeFy.isTest)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/formatters.dart';
@@ -42,9 +43,17 @@ class InvoiceFormScreen extends StatefulWidget {
 }
 
 class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
+  static final DateTime _minPickerDate = DateTime(2015);
+  static final DateTime _maxPickerDate = DateTime(2040);
+
   bool _loadingInit = false;
+  String? _initError;
   bool _saving = false;
+  bool _openingDialog = false;
+  bool _confirmingDiscard = false;
   bool _dirty = false;
+  int _balanceSeq = 0;
+  int _seqReq = 0;
 
   late String _paymentMode =
       widget.existing?.paymentMode ?? widget.copyFrom?.paymentMode ?? 'debit';
@@ -91,7 +100,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   late final FocusNode _docDateFocus = _makeControlFocus(
     onActivate: () => _pickDate(isDocDate: true),
     onDelete: () {
-      if (_docDate != null) {
+      if (_docDate != null && !_saving) {
         setState(() {
           _docDate = null;
           _dirty = true;
@@ -122,6 +131,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   bool get _isSale => widget.invoiceType == 'sale';
   bool get _isEdit => widget.existing != null;
   bool get _showCases => _isSale && widget.company.showCasesField;
+  bool get _isBlocked => _loadingInit || _saving || _initError != null;
 
   String get _taxMode {
     if (_party == null) return 'igst';
@@ -142,6 +152,12 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
     if (today.isBefore(widget.fy.startDate)) return widget.fy.startDate;
     if (today.isAfter(widget.fy.endDate)) return widget.fy.endDate;
     return today;
+  }
+
+  DateTime _clampPickerDate(DateTime date) {
+    if (date.isBefore(_minPickerDate)) return _minPickerDate;
+    if (date.isAfter(_maxPickerDate)) return _maxPickerDate;
+    return date;
   }
 
   List<FocusNode> _orderedNodes() => [
@@ -300,8 +316,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   FocusNode _makeNoteFocus() {
-    late final FocusNode node;
-    node = FocusNode(
+    final node = FocusNode(
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
             (event.logicalKey == LogicalKeyboardKey.enter ||
@@ -368,13 +383,14 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
 
   void _focusPartyInitial() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_loadingInit) {
+      if (mounted && !_loadingInit && _initError == null) {
         _partyFocus.requestFocus();
       }
     });
   }
 
   void _togglePaymentMode() {
+    if (_isBlocked) return;
     setState(() {
       _paymentMode = _paymentMode == 'debit' ? 'cash' : 'debit';
       _dirty = true;
@@ -382,6 +398,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   void _toggleDocType() {
+    if (_isBlocked) return;
     setState(() {
       _docType = _docType == 'Tax Invoice' ? 'Bill of Supply' : 'Tax Invoice';
       _dirty = true;
@@ -389,7 +406,8 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   void _toggleRoundOffMode() {
-    final currentRoundOff = _totals.roundOff;
+    if (_isBlocked) return;
+    final currentRoundOff = _totals.roundOff == 0 ? 0.0 : _totals.roundOff;
     setState(() {
       _autoRoundOff = !_autoRoundOff;
       if (!_autoRoundOff) {
@@ -413,6 +431,20 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
       _loadingInit = true;
     }
     _initData();
+  }
+
+  @override
+  void didUpdateWidget(covariant InvoiceFormScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.company.id != widget.company.id ||
+        oldWidget.fy.id != widget.fy.id) {
+      if (_isSale && !_isEdit) {
+        _refreshPreviewSeq();
+      }
+      if (_party != null) {
+        _loadPartyBalance(_party!.id);
+      }
+    }
   }
 
   @override
@@ -442,13 +474,41 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
     super.dispose();
   }
 
+  Future<void> _refreshPreviewSeq() async {
+    final req = ++_seqReq;
+    try {
+      final seq = await BillsRepository.fetchNextSalesSeq(widget.fy.id);
+      if (!mounted || req != _seqReq) return;
+      setState(() => _previewSeq = seq);
+    } catch (_) {
+      // Non-fatal fallback to widget.fy.nextSalesSeq
+    }
+  }
+
+  Future<void> _retryInit() async {
+    setState(() {
+      _loadingInit = true;
+      _initError = null;
+    });
+    await _initData();
+  }
+
   Future<void> _initData() async {
     final source = widget.existing ?? widget.copyFrom;
+    final req = ++_seqReq;
 
     try {
       if (_isSale && !_isEdit) {
-        final seq = await BillsRepository.fetchNextSalesSeq(widget.fy.id);
-        if (mounted) _previewSeq = seq;
+        try {
+          final seq = await BillsRepository.fetchNextSalesSeq(widget.fy.id);
+          if (mounted && req == _seqReq) _previewSeq = seq;
+        } catch (e) {
+          if (mounted && source == null) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Could not fetch next bill no.: $e')),
+            );
+          }
+        }
       }
 
       if (source != null) {
@@ -458,18 +518,30 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
         ]);
         if (!mounted) return;
         _party = results[0] as Party?;
-        _items = results[1] as List<InvoiceItem>;
+        _items = List<InvoiceItem>.from(results[1] as List<InvoiceItem>);
         _syncItemFocusNodes();
         if (_isEdit) {
           _autoRoundOff = false;
-          _roundOffCtrl.text = AppFormat.plain2(source.roundOff);
+          _roundOffCtrl.text = AppFormat.plain2(
+            source.roundOff == 0 ? 0.0 : source.roundOff,
+          );
         }
         if (_party != null) {
           _loadPartyBalance(_party!.id);
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Original party not found. Please select a party.'),
+            ),
+          );
         }
       }
+      _initError = null;
     } catch (e) {
-      if (mounted) {
+      if (!mounted) return;
+      if (source != null) {
+        _initError = e.toString();
+      } else {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Error loading bill: $e')));
       }
@@ -482,32 +554,43 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   Future<void> _loadPartyBalance(String partyId) async {
+    final seq = ++_balanceSeq;
+    final companyId = widget.company.id;
+    final fyId = widget.fy.id;
+
     setState(() => _loadingBalance = true);
     try {
       final bal = await BillsRepository.fetchPartyBalance(
-        companyId: widget.company.id,
-        fyId: widget.fy.id,
+        companyId: companyId,
+        fyId: fyId,
         partyId: partyId,
         excludeInvoiceId: widget.existing?.id,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _balanceSeq || _party?.id != partyId) return;
       setState(() {
         _partyBalance = bal;
         _loadingBalance = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _balanceSeq) return;
       setState(() => _loadingBalance = false);
     }
   }
 
   Future<void> _pickParty() async {
-    final selected = await PartyPickerSheet.show(
-      context,
-      company: widget.company,
-      fy: widget.fy,
-      invoiceType: widget.invoiceType,
-    );
+    if (_isBlocked || _openingDialog) return;
+    _openingDialog = true;
+    Party? selected;
+    try {
+      selected = await PartyPickerSheet.show(
+        context,
+        company: widget.company,
+        fy: widget.fy,
+        invoiceType: widget.invoiceType,
+      );
+    } finally {
+      _openingDialog = false;
+    }
     if (selected == null || !mounted) {
       if (mounted) _partyFocus.requestFocus();
       return;
@@ -532,25 +615,35 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   Future<void> _addItem() async {
-    final product = await ProductPickerSheet.show(context);
-    if (product == null || !mounted) {
-      if (mounted) _addItemFocus.requestFocus();
-      return;
-    }
+    if (_isBlocked || _openingDialog) return;
+    _openingDialog = true;
+    InvoiceItem? item;
+    try {
+      final product = await ProductPickerSheet.show(
+        context,
+        company: widget.company,
+      );
+      if (product == null || !mounted) {
+        if (mounted) _addItemFocus.requestFocus();
+        return;
+      }
 
-    final item = await LineItemSheet.show(
-      context,
-      product: product,
-      taxMode: _taxMode,
-      docType: _docType,
-    );
+      item = await LineItemSheet.show(
+        context,
+        product: product,
+        taxMode: _taxMode,
+        docType: _docType,
+      );
+    } finally {
+      _openingDialog = false;
+    }
     if (item == null || !mounted) {
       if (mounted) _addItemFocus.requestFocus();
       return;
     }
 
     setState(() {
-      _items = [..._items, item];
+      _items = [..._items, item!];
       _dirty = true;
       _syncItemFocusNodes();
     });
@@ -560,14 +653,23 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   Future<void> _editItem(int index) async {
-    final updated = await LineItemSheet.show(
-      context,
-      existing: _items[index],
-      taxMode: _taxMode,
-      docType: _docType,
-    );
+    if (_isBlocked || _openingDialog || index < 0 || index >= _items.length) {
+      return;
+    }
+    _openingDialog = true;
+    InvoiceItem? updated;
+    try {
+      updated = await LineItemSheet.show(
+        context,
+        existing: _items[index],
+        taxMode: _taxMode,
+        docType: _docType,
+      );
+    } finally {
+      _openingDialog = false;
+    }
     if (!mounted) return;
-    if (updated != null) {
+    if (updated != null && index < _items.length) {
       final copy = [..._items];
       copy[index] = updated;
       setState(() {
@@ -583,6 +685,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   void _removeItem(int index) {
+    if (_isBlocked || index < 0 || index >= _items.length) return;
     final copy = [..._items]..removeAt(index);
     setState(() {
       _items = copy;
@@ -601,20 +704,27 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
   }
 
   Future<void> _pickDate({required bool isDocDate}) async {
-    final initial = isDocDate ? (_docDate ?? _invoiceDate) : _invoiceDate;
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: initial,
-      firstDate: DateTime(2015),
-      lastDate: DateTime(2040),
-    );
+    if (_isBlocked || _openingDialog) return;
+    _openingDialog = true;
+    DateTime? picked;
+    try {
+      final rawInitial = isDocDate ? (_docDate ?? _invoiceDate) : _invoiceDate;
+      picked = await showDatePicker(
+        context: context,
+        initialDate: _clampPickerDate(rawInitial),
+        firstDate: _minPickerDate,
+        lastDate: _maxPickerDate,
+      );
+    } finally {
+      _openingDialog = false;
+    }
     if (!mounted) return;
     if (picked != null) {
       setState(() {
         if (isDocDate) {
           _docDate = picked;
         } else {
-          _invoiceDate = picked;
+          _invoiceDate = picked!;
         }
         _dirty = true;
       });
@@ -624,18 +734,27 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
 
   Future<void> _openExistingExport() async {
     final existing = widget.existing;
-    if (existing == null || _loadingInit || _saving) return;
-    await openInvoiceExport(
-      context: context,
-      company: widget.company,
-      fy: widget.fy,
-      invoice: existing,
-      party: _party?.id == existing.partyId ? _party : null,
-    );
+    if (existing == null || _isBlocked || _openingDialog) return;
+    _openingDialog = true;
+    try {
+      await openInvoiceExport(
+        context: context,
+        company: widget.company,
+        fy: widget.fy,
+        invoice: existing,
+        party: _party?.id == existing.partyId ? _party : null,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Could not open export: $e')));
+    } finally {
+      _openingDialog = false;
+    }
   }
 
   Future<void> _save({required bool printAfter}) async {
-    if (_saving) return;
+    if (_isBlocked || _openingDialog) return;
 
     if (_party == null) {
       ScaffoldMessenger.of(context)
@@ -659,8 +778,9 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
 
     setState(() => _saving = true);
 
+    Invoice saved;
     try {
-      final saved = await BillsRepository.saveInvoice(
+      saved = await BillsRepository.saveInvoice(
         existing: widget.existing,
         company: widget.company,
         fy: widget.fy,
@@ -671,30 +791,24 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
         taxMode: _taxMode,
         manualInvoiceNo: _billNoCtrl.text.trim(),
         invoiceDate: _invoiceDate,
-        docNo: _docNoCtrl.text,
+        docNo: _docNoCtrl.text.trim(),
         docDate: _docDate,
-        casesCount: int.tryParse(_casesCtrl.text.trim()),
-        note: _noteCtrl.text,
+        casesCount: _showCases
+            ? int.tryParse(_casesCtrl.text.trim())
+            : widget.existing?.casesCount,
+        note: _noteCtrl.text.trim(),
         totals: _totals,
       );
-
+    } on PostgrestException catch (e) {
       if (!mounted) return;
-      _dirty = false;
-      if (printAfter) {
-        setState(() => _saving = false);
-        await openInvoiceExport(
-          context: context,
-          company: widget.company,
-          fy: widget.fy,
-          invoice: saved,
-          party: _party,
-        );
-        if (!mounted) return;
-      }
-      Navigator.pop(
-        context,
-        InvoiceSaveResult(invoice: saved, printRequested: false),
-      );
+      setState(() => _saving = false);
+      final text = switch (e.code) {
+        '23505' => 'Duplicate bill number in FY ${widget.fy.label}',
+        '42703' => 'Database schema is missing a required column. Run the Supabase SQL migration first.',
+        _ => 'Save failed: ${e.message}',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+      return;
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -702,28 +816,69 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
           ? 'Duplicate bill number in FY ${widget.fy.label}'
           : 'Save failed: $e';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+      return;
     }
+
+    if (!mounted) return;
+    _dirty = false;
+
+    if (printAfter) {
+      _openingDialog = true;
+      try {
+        await openInvoiceExport(
+          context: context,
+          company: widget.company,
+          fy: widget.fy,
+          invoice: saved,
+          party: _party,
+        );
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Saved ${saved.invoiceNo}, but print view failed: $e',
+              ),
+            ),
+          );
+        }
+      } finally {
+        _openingDialog = false;
+      }
+      if (!mounted) return;
+    }
+
+    Navigator.pop(
+      context,
+      InvoiceSaveResult(invoice: saved, printRequested: false),
+    );
   }
 
   Future<bool> _confirmDiscard() async {
     if (!_dirty) return true;
-    final leave = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Discard changes?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Stay'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Discard'),
-          ),
-        ],
-      ),
-    );
-    return leave ?? false;
+    if (_confirmingDiscard) return false;
+    _confirmingDiscard = true;
+    try {
+      final leave = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Discard changes?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Stay'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Discard'),
+            ),
+          ],
+        ),
+      );
+      return leave ?? false;
+    } finally {
+      _confirmingDiscard = false;
+    }
   }
 
   String get _displayTitle {
@@ -745,9 +900,9 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
     final totals = _totals;
 
     return PopScope(
-      canPop: !_dirty,
+      canPop: !_dirty && !_saving,
       onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
+        if (didPop || _saving) return;
         final discard = await _confirmDiscard();
         if (discard && context.mounted) {
           Navigator.pop(context);
@@ -774,8 +929,9 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
           const SingleActivator(
             LogicalKeyboardKey.escape,
             includeRepeats: false,
-          ): () =>
-              Navigator.maybePop(context),
+          ): () {
+            if (!_saving) Navigator.maybePop(context);
+          },
         },
         child: Scaffold(
           appBar: AppBar(
@@ -784,9 +940,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
               if (_isEdit)
                 IconButton(
                   tooltip: 'Export / Print PDF',
-                  onPressed: (_loadingInit || _saving)
-                      ? null
-                      : _openExistingExport,
+                  onPressed: _isBlocked ? null : _openExistingExport,
                   icon: const Icon(Icons.picture_as_pdf_outlined),
                 ),
             ],
@@ -800,8 +954,8 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                       Text(
                         _displayTitle,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 20,
+                        style: TextStyle(
+                          fontSize: isCompact ? 18 : 20,
                           fontWeight: FontWeight.w900,
                           letterSpacing: -0.2,
                         ),
@@ -818,41 +972,43 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainer,
-                    borderRadius: BorderRadius.circular(9),
-                    border: Border.all(color: scheme.outlineVariant),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        'Total',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: scheme.onSurfaceVariant,
+                if (!isCompact) ...[
+                  const SizedBox(width: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainer,
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Total',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        AppFormat.rupee(totals.grandTotal),
-                        style: AppTheme.moneyStyle(
-                          context,
-                          bold: true,
-                          fontSize: 16,
-                          color: scheme.primary,
+                        const SizedBox(width: 8),
+                        Text(
+                          AppFormat.rupee(totals.grandTotal),
+                          style: AppTheme.moneyStyle(
+                            context,
+                            bold: true,
+                            fontSize: 16,
+                            color: scheme.primary,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -876,6 +1032,41 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
               Expanded(
                 child: _loadingInit
                     ? const Center(child: CircularProgressIndicator())
+                    : _initError != null
+                    ? Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          child: Card(
+                            margin: const EdgeInsets.all(16),
+                            child: Padding(
+                              padding: const EdgeInsets.all(20),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Text(
+                                    'Failed to load bill',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  SelectableText(
+                                    _initError!,
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                  const SizedBox(height: 14),
+                                  FilledButton.icon(
+                                    onPressed: _retryInit,
+                                    icon: const Icon(Icons.refresh),
+                                    label: const Text('Retry'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
                     : SingleChildScrollView(
                         padding: EdgeInsets.fromLTRB(
                           isCompact ? 12 : 16,
@@ -925,6 +1116,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
     InvoiceTotals totals,
   ) {
     final scheme = Theme.of(context).colorScheme;
+    final disableActions = _isBlocked;
 
     return SafeArea(
       top: false,
@@ -978,7 +1170,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                                 height: 46,
                                 child: OutlinedButton.icon(
                                   focusNode: _saveFocus,
-                                  onPressed: _saving
+                                  onPressed: disableActions
                                       ? null
                                       : () => _save(printAfter: false),
                                   icon: const Icon(
@@ -1002,7 +1194,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                                 height: 46,
                                 child: FilledButton.icon(
                                   focusNode: _savePrintFocus,
-                                  onPressed: _saving
+                                  onPressed: disableActions
                                       ? null
                                       : () => _save(printAfter: true),
                                   icon: const Icon(
@@ -1071,7 +1263,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                               ),
-                              onPressed: _saving
+                              onPressed: disableActions
                                   ? null
                                   : () => _save(printAfter: false),
                               icon: const Icon(Icons.save_outlined, size: 19),
@@ -1097,7 +1289,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                               ),
-                              onPressed: _saving
+                              onPressed: disableActions
                                   ? null
                                   : () => _save(printAfter: true),
                               icon: const Icon(Icons.print_outlined, size: 19),
@@ -1372,17 +1564,24 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                 const SizedBox(height: 14),
                 docTypeField,
                 const SizedBox(height: 14),
-                Row(
-                  children: [
-                    if (casesField != null) ...[
-                      SizedBox(width: 92, child: casesField),
+                if (casesField != null) ...[
+                  Row(
+                    children: [
+                      SizedBox(width: 88, child: casesField),
                       const SizedBox(width: 10),
+                      Expanded(child: docNoField),
                     ],
-                    Expanded(child: docNoField),
-                    const SizedBox(width: 10),
-                    Expanded(child: docDateField),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 14),
+                  docDateField,
+                ] else
+                  Row(
+                    children: [
+                      Expanded(child: docNoField),
+                      const SizedBox(width: 10),
+                      Expanded(child: docDateField),
+                    ],
+                  ),
               ],
             );
           },
@@ -1414,7 +1613,7 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
                 const Spacer(),
                 FilledButton.icon(
                   focusNode: _addItemFocus,
-                  onPressed: _addItem,
+                  onPressed: _isBlocked ? null : _addItem,
                   icon: const Icon(Icons.add, size: 18),
                   label: const Text(
                     'Add Item',
@@ -1529,8 +1728,8 @@ class _InvoiceFormScreenState extends State<InvoiceFormScreen> {
           else
             LayoutBuilder(
               builder: (_, constraints) {
-                final tableWidth = constraints.maxWidth < 780
-                    ? 780.0
+                final tableWidth = constraints.maxWidth < 860
+                    ? 860.0
                     : constraints.maxWidth;
                 return SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
@@ -2045,6 +2244,7 @@ class _FocusableFieldBox extends StatelessWidget {
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
             child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () {
                 focusNode.requestFocus();
                 onTap();
@@ -2152,6 +2352,7 @@ class _BinaryToggleField extends StatelessWidget {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 6),

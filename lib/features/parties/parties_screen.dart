@@ -31,6 +31,7 @@ class _PartiesScreenState extends State<PartiesScreen> {
   bool _loading = true;
   String? _error;
   String _groupFilter = 'all'; // 'all' | 'debtor' | 'creditor' | 'both'
+  int _loadSeq = 0;
 
   List<Party> _parties = [];
   Map<String, OpeningBalance> _openingMap = {};
@@ -38,7 +39,20 @@ class _PartiesScreenState extends State<PartiesScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(notifyStart: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant PartiesScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.company.id != widget.company.id ||
+        oldWidget.fy.id != widget.fy.id) {
+      _parties = [];
+      _openingMap = {};
+      _loading = true;
+      _error = null;
+      _load(notifyStart: false);
+    }
   }
 
   @override
@@ -47,21 +61,31 @@ class _PartiesScreenState extends State<PartiesScreen> {
     super.dispose();
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _load({bool notifyStart = true}) async {
+    final seq = ++_loadSeq;
+    final companyId = widget.company.id;
+    final fyId = widget.fy.id;
+
+    if (notifyStart && mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
 
     try {
       final client = Supabase.instance.client;
       final results = await Future.wait([
-        client.from('parties').select().order('name'),
+        client
+            .from('parties')
+            .select()
+            .eq('company_id', companyId)
+            .order('name'),
         client
             .from('party_opening_balances')
             .select()
-            .eq('company_id', widget.company.id)
-            .eq('fy_id', widget.fy.id),
+            .eq('company_id', companyId)
+            .eq('fy_id', fyId),
       ]);
 
       final parties = (results[0] as List)
@@ -76,14 +100,23 @@ class _PartiesScreenState extends State<PartiesScreen> {
         openMap[ob.partyId] = ob;
       }
 
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _parties = parties;
         _openingMap = openMap;
         _loading = false;
       });
+    } on PostgrestException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      final msg = e.code == '42703'
+          ? 'Missing company_id column on parties table. Run the Supabase SQL migration first.'
+          : e.message;
+      setState(() {
+        _error = msg;
+        _loading = false;
+      });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = e.toString();
         _loading = false;
@@ -97,9 +130,11 @@ class _PartiesScreenState extends State<PartiesScreen> {
       if (_groupFilter != 'all' && p.groupType != _groupFilter) return false;
       if (q.isEmpty) return true;
       return p.name.toLowerCase().contains(q) ||
+          (p.alias ?? '').toLowerCase().contains(q) ||
           (p.city ?? '').toLowerCase().contains(q) ||
           (p.gstin ?? '').toLowerCase().contains(q) ||
           (p.bankName ?? '').toLowerCase().contains(q) ||
+          (p.phone ?? '').toLowerCase().contains(q) ||
           p.stateName.toLowerCase().contains(q);
     }).toList();
   }
@@ -158,15 +193,19 @@ class _PartiesScreenState extends State<PartiesScreen> {
       await Supabase.instance.client
           .from('parties')
           .delete()
-          .eq('id', party.id);
+          .eq('id', party.id)
+          .eq('company_id', widget.company.id);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Deleted "${party.name}"')));
       await _load();
     } on PostgrestException catch (e) {
       if (!mounted) return;
+      final details = (e.details ?? '').toString().toLowerCase();
       final msg = e.code == '23503'
-          ? 'Cannot delete "${party.name}" because invoices or payments exist for it.'
+          ? (details.contains('opening')
+                ? 'Cannot delete "${party.name}" because opening balance entries still reference it.'
+                : 'Cannot delete "${party.name}" because invoices or payments exist for it.')
           : e.message;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (e) {
@@ -212,7 +251,7 @@ class _PartiesScreenState extends State<PartiesScreen> {
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       Text(
-                        '${_parties.length} total · Opening balances for FY ${widget.fy.label}',
+                        '${widget.company.name} · ${_parties.length} total · Opening balances for FY ${widget.fy.label}',
                         style: Theme.of(context).textTheme.bodySmall
                             ?.copyWith(color: scheme.onSurfaceVariant),
                       ),
@@ -288,7 +327,7 @@ class _PartiesScreenState extends State<PartiesScreen> {
                           ? 'No parties added yet'
                           : 'No matching parties',
                       subtitle: _parties.isEmpty
-                          ? 'Add buyers, suppliers, or bank accounts like Axis Bank to start billing.'
+                          ? 'Add buyers, suppliers, or bank accounts like Axis Bank for ${widget.company.name}.'
                           : 'Try a different search or filter.',
                       actionLabel: _parties.isEmpty ? 'Add First Party' : null,
                       onAction: _parties.isEmpty ? () => _openForm() : null,
@@ -305,8 +344,10 @@ class _PartiesScreenState extends State<PartiesScreen> {
 
   Widget _buildMobileList(List<Party> items) {
     final scheme = Theme.of(context).colorScheme;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+
     return ListView.separated(
-      padding: const EdgeInsets.only(bottom: 84),
+      padding: EdgeInsets.only(bottom: 84 + bottomInset),
       itemCount: items.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
@@ -595,6 +636,8 @@ class PartyFormSheet extends StatefulWidget {
 class _PartyFormSheetState extends State<PartyFormSheet> {
   final _formKey = GlobalKey<FormState>();
   bool _saving = false;
+  // Prevents duplicate party inserts if opening-balance save fails and user retries.
+  Party? _persistedParty;
 
   late final _nameCtrl = TextEditingController(text: widget.party?.name ?? '');
   late final _aliasCtrl = TextEditingController(
@@ -657,8 +700,9 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
   }
 
   void _onGstinChanged(String value) {
-    if (value.length >= 2) {
-      final matched = IndianStates.tryByCode(value.substring(0, 2));
+    final trimmed = value.trim();
+    if (trimmed.length >= 2) {
+      final matched = IndianStates.tryByCode(trimmed.substring(0, 2));
       if (matched != null && matched.code != _stateCode) {
         setState(() => _stateCode = matched.code);
       }
@@ -672,10 +716,11 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
     try {
       final client = Supabase.instance.client;
       final state = IndianStates.byCode(_stateCode);
+      final existingPartyId = widget.party?.id ?? _persistedParty?.id;
 
       final draft = Party(
-        id: widget.party?.id ?? '',
-        name: _nameCtrl.text,
+        id: existingPartyId ?? '',
+        name: _nameCtrl.text.trim(),
         alias: AppFormat.nullIfBlank(_aliasCtrl.text),
         groupType: _groupType,
         address: AppFormat.nullIfBlank(_addressCtrl.text),
@@ -692,17 +737,26 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
       );
 
       final Map<String, dynamic> savedPartyRow;
-      if (widget.party == null) {
+      if (existingPartyId == null) {
+        final insertPayload = <String, dynamic>{
+          ...draft.toPayload(),
+          'company_id': widget.company.id,
+        };
         savedPartyRow = await client
             .from('parties')
-            .insert(draft.toPayload())
+            .insert(insertPayload)
             .select()
             .single();
       } else {
+        final updatePayload = <String, dynamic>{
+          ...draft.toPayload(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        }..remove('company_id');
         savedPartyRow = await client
             .from('parties')
-            .update(draft.toPayload())
-            .eq('id', widget.party!.id)
+            .update(updatePayload)
+            .eq('id', existingPartyId)
+            .eq('company_id', widget.company.id)
             .select()
             .single();
       }
@@ -710,6 +764,7 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
       final savedParty = Party.fromJson(
         Map<String, dynamic>.from(savedPartyRow),
       );
+      _persistedParty = savedParty;
 
       // Save opening balance for active company + FY (version-safe select -> update/insert)
       final openingAmount = double.tryParse(_openingCtrl.text.trim()) ?? 0.0;
@@ -758,6 +813,15 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
 
       if (!mounted) return;
       Navigator.pop(context, PartySaveResult(savedParty, savedOb));
+    } on PostgrestException catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      final msg = switch (e.code) {
+        '42703' => 'Missing company_id column on parties table. Run the Supabase SQL migration first.',
+        '23505' => 'A party with the same unique name or GSTIN already exists. Check your table unique constraints include company_id.',
+        _ => 'Could not save party: ${e.message}',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -815,7 +879,7 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
                 shrinkWrap: true,
                 padding: const EdgeInsets.all(20),
                 children: [
-                  _SectionLabel('Basic Details'),
+                  const _SectionLabel('Basic Details'),
                   const SizedBox(height: 10),
                   TextFormField(
                     controller: _nameCtrl,
@@ -967,7 +1031,7 @@ class _PartyFormSheetState extends State<PartyFormSheet> {
                     decoration: const InputDecoration(labelText: 'Address'),
                   ),
                   const SizedBox(height: 20),
-                  _SectionLabel('Bank Account Details (Optional)'),
+                  const _SectionLabel('Bank Account Details (Optional)'),
                   const SizedBox(height: 10),
                   Row(
                     children: [

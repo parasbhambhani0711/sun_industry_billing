@@ -5,10 +5,13 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/app_theme.dart';
 import '../../core/formatters.dart';
 import '../../core/responsive.dart';
+import '../../models/company.dart';
 import '../../models/product.dart';
 
 class ProductsScreen extends StatefulWidget {
-  const ProductsScreen({super.key});
+  final Company company;
+
+  const ProductsScreen({super.key, required this.company});
 
   @override
   State<ProductsScreen> createState() => _ProductsScreenState();
@@ -18,12 +21,24 @@ class _ProductsScreenState extends State<ProductsScreen> {
   final _searchCtrl = TextEditingController();
   bool _loading = true;
   String? _error;
+  int _loadSeq = 0;
   List<Product> _products = [];
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(notifyStart: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant ProductsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.company.id != widget.company.id) {
+      _products = [];
+      _loading = true;
+      _error = null;
+      _load(notifyStart: false);
+    }
   }
 
   @override
@@ -32,27 +47,42 @@ class _ProductsScreenState extends State<ProductsScreen> {
     super.dispose();
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _load({bool notifyStart = true}) async {
+    final seq = ++_loadSeq;
+    final companyId = widget.company.id;
+
+    if (notifyStart && mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
 
     try {
       final rows = await Supabase.instance.client
           .from('products')
           .select()
+          .eq('company_id', companyId)
           .order('name');
 
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _products = (rows as List)
             .map((e) => Product.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
         _loading = false;
       });
+    } on PostgrestException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      final msg = e.code == '42703'
+          ? 'Missing company_id column on products table. Run the Supabase SQL migration first.'
+          : e.message;
+      setState(() {
+        _error = msg;
+        _loading = false;
+      });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = e.toString();
         _loading = false;
@@ -73,7 +103,11 @@ class _ProductsScreenState extends State<ProductsScreen> {
   }
 
   Future<void> _openForm([Product? product]) async {
-    final saved = await ProductFormSheet.show(context, product: product);
+    final saved = await ProductFormSheet.show(
+      context,
+      company: widget.company,
+      product: product,
+    );
     if (saved == null || !mounted) return;
 
     await _load();
@@ -93,7 +127,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Delete Product?'),
         content: Text(
-          'Delete "${product.name}" from the catalog?\n'
+          'Delete "${product.name}" from ${widget.company.name}\'s catalog?\n'
           'Existing saved invoices will keep their item text unchanged.',
         ),
         actions: [
@@ -118,11 +152,18 @@ class _ProductsScreenState extends State<ProductsScreen> {
       await Supabase.instance.client
           .from('products')
           .delete()
-          .eq('id', product.id);
+          .eq('id', product.id)
+          .eq('company_id', widget.company.id);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Deleted "${product.name}"')));
       await _load();
+    } on PostgrestException catch (e) {
+      if (!mounted) return;
+      final msg = e.code == '23503'
+          ? 'Cannot delete "${product.name}" because existing records still reference it.'
+          : e.message;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -162,7 +203,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       Text(
-                        '${_products.length} catalog items · Quick-pick master for billing (no stock tracking)',
+                        '${widget.company.name} · ${_products.length} catalog items · Quick-pick master for billing (no stock tracking)',
                         style: Theme.of(context).textTheme.bodySmall
                             ?.copyWith(color: scheme.onSurfaceVariant),
                       ),
@@ -185,28 +226,25 @@ class _ProductsScreenState extends State<ProductsScreen> {
               ],
             ),
             const SizedBox(height: 14),
-            SizedBox(
-              width: isCompact ? double.infinity : 320,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SizedBox(
-                  width: isCompact ? double.infinity : 320,
-                  child: TextField(
-                    controller: _searchCtrl,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      hintText: 'Search product name or HSN...',
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      suffixIcon: _searchCtrl.text.isEmpty
-                          ? null
-                          : IconButton(
-                              icon: const Icon(Icons.close, size: 18),
-                              onPressed: () {
-                                _searchCtrl.clear();
-                                setState(() {});
-                              },
-                            ),
-                    ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                width: isCompact ? double.infinity : 320,
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    hintText: 'Search product name or HSN...',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _searchCtrl.text.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() {});
+                            },
+                          ),
                   ),
                 ),
               ),
@@ -256,7 +294,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
                           const SizedBox(height: 6),
                           Text(
                             _products.isEmpty
-                                ? 'Add items like CEILING ROSE or SKP to auto-fill HSN, rate & GST while billing.'
+                                ? 'Add items like CEILING ROSE or SKP for ${widget.company.name} to auto-fill HSN, rate & GST while billing.'
                                 : 'Try a different keyword.',
                             textAlign: TextAlign.center,
                             style: Theme.of(context).textTheme.bodySmall
@@ -285,8 +323,10 @@ class _ProductsScreenState extends State<ProductsScreen> {
 
   Widget _buildMobileList(List<Product> items) {
     final scheme = Theme.of(context).colorScheme;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+
     return ListView.separated(
-      padding: const EdgeInsets.only(bottom: 84),
+      padding: EdgeInsets.only(bottom: 84 + bottomInset),
       itemCount: items.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
@@ -323,6 +363,7 @@ class _ProductsScreenState extends State<ProductsScreen> {
                       ],
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Text(
                     AppFormat.rupee(p.defaultRate),
                     style: AppTheme.moneyStyle(
@@ -429,11 +470,16 @@ class _ProductsScreenState extends State<ProductsScreen> {
 
 /// Reusable Add/Edit Product form — Dialog on desktop, Bottom Sheet on mobile.
 class ProductFormSheet extends StatefulWidget {
+  final Company company;
   final Product? product;
 
-  const ProductFormSheet({super.key, this.product});
+  const ProductFormSheet({super.key, required this.company, this.product});
 
-  static Future<Product?> show(BuildContext context, {Product? product}) {
+  static Future<Product?> show(
+    BuildContext context, {
+    required Company company,
+    Product? product,
+  }) {
     final isCompact = Responsive.isCompact(context);
     if (isCompact) {
       return showModalBottomSheet<Product>(
@@ -443,7 +489,7 @@ class ProductFormSheet extends StatefulWidget {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
-        builder: (_) => ProductFormSheet(product: product),
+        builder: (_) => ProductFormSheet(company: company, product: product),
       );
     }
 
@@ -453,7 +499,7 @@ class ProductFormSheet extends StatefulWidget {
       builder: (_) => Dialog(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 500),
-          child: ProductFormSheet(product: product),
+          child: ProductFormSheet(company: company, product: product),
         ),
       ),
     );
@@ -506,7 +552,7 @@ class _ProductFormSheetState extends State<ProductFormSheet> {
       final client = Supabase.instance.client;
       final draft = Product(
         id: widget.product?.id ?? '',
-        name: _nameCtrl.text,
+        name: _nameCtrl.text.trim(),
         hsnCode: AppFormat.nullIfBlank(_hsnCtrl.text),
         unit: AppFormat.nullIfBlank(_unitCtrl.text)?.toUpperCase(),
         defaultRate: double.tryParse(_rateCtrl.text.trim()) ?? 0,
@@ -515,22 +561,40 @@ class _ProductFormSheetState extends State<ProductFormSheet> {
 
       final Map<String, dynamic> row;
       if (widget.product == null) {
+        final insertPayload = <String, dynamic>{
+          ...draft.toPayload(),
+          'company_id': widget.company.id,
+        };
         row = await client
             .from('products')
-            .insert(draft.toPayload())
+            .insert(insertPayload)
             .select()
             .single();
       } else {
+        final updatePayload = <String, dynamic>{
+          ...draft.toPayload(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        }..remove('company_id');
         row = await client
             .from('products')
-            .update(draft.toPayload())
+            .update(updatePayload)
             .eq('id', widget.product!.id)
+            .eq('company_id', widget.company.id)
             .select()
             .single();
       }
 
       if (!mounted) return;
       Navigator.pop(context, Product.fromJson(Map<String, dynamic>.from(row)));
+    } on PostgrestException catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      final msg = switch (e.code) {
+        '42703' => 'Missing company_id column on products table. Run the Supabase SQL migration first.',
+        '23505' => 'A product with the same unique name already exists. Check your table unique constraints include company_id.',
+        _ => 'Could not save product: ${e.message}',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -541,6 +605,7 @@ class _ProductFormSheetState extends State<ProductFormSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final currentGst = double.tryParse(_gstCtrl.text.trim());
 
@@ -554,10 +619,22 @@ class _ProductFormSheetState extends State<ProductFormSheet> {
             child: Row(
               children: [
                 Expanded(
-                  child: Text(
-                    widget.product == null ? 'Add New Product' : 'Edit Product',
-                    style: Theme.of(context).textTheme.titleLarge
-                        ?.copyWith(fontWeight: FontWeight.w800),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.product == null
+                            ? 'Add New Product'
+                            : 'Edit Product',
+                        style: Theme.of(context).textTheme.titleLarge
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        widget.company.name,
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
                   ),
                 ),
                 IconButton(
@@ -651,6 +728,15 @@ class _ProductFormSheetState extends State<ProductFormSheet> {
                             labelText: 'Default GST %',
                             suffixText: '%',
                           ),
+                          validator: (v) {
+                            final t = (v ?? '').trim();
+                            if (t.isEmpty) return null;
+                            final parsed = double.tryParse(t);
+                            if (parsed == null || parsed < 0 || parsed > 100) {
+                              return 'Enter 0 to 100';
+                            }
+                            return null;
+                          },
                         ),
                       ),
                     ],
