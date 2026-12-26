@@ -52,12 +52,16 @@ class LedgerRepository {
   static String _sqlDate(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
-  static double _round2(double v) => (v * 100).roundToDouble() / 100;
+  static double _round2(double v) {
+    final rounded = (v * 100).roundToDouble() / 100;
+    return rounded == 0 ? 0.0 : rounded;
+  }
 
   static Future<List<Party>> fetchParties(String companyId) async {
     final rows = await _client
         .from('parties')
         .select()
+        .eq('company_id', companyId)
         .order('name', ascending: true);
 
     return (rows as List)
@@ -95,7 +99,9 @@ class LedgerRepository {
           .order('invoice_date', ascending: true),
       _client
           .from('payments')
-          .select('id, payment_type, voucher_no, payment_date, amount, mode')
+          .select(
+            'id, payment_type, voucher_no, payment_date, amount, mode, note',
+          )
           .eq('company_id', companyId)
           .eq('fy_id', fyId)
           .eq('party_id', party.id)
@@ -142,10 +148,12 @@ class LedgerRepository {
       final type = (r['payment_type'] as String?) ?? 'receipt';
       final amt = AppFormat.parseNum(r['amount']);
       final mode = (r['mode'] as String?)?.trim();
+      final note = (r['note'] as String?)?.trim();
       final isReceipt = type == 'receipt';
       final parts = <String>[
         isReceipt ? 'Receipt' : 'Payment',
         if (mode != null && mode.isNotEmpty) mode.toUpperCase(),
+        if (note != null && note.isNotEmpty) note,
       ];
       rawTx.add(
         _RawTx(
@@ -232,6 +240,7 @@ class LedgerRepository {
       'payment_date': _sqlDate(paymentDate),
       'mode': mode,
       'voucher_no': AppFormat.nullIfBlank(voucherNo ?? ''),
+      'note': AppFormat.nullIfBlank(note ?? ''),
     });
   }
 
