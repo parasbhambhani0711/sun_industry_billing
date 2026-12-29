@@ -3,6 +3,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/app_theme.dart';
 import 'core/env.dart';
+import 'features/company/company_picker_screen.dart';
 import 'features/splash/splash_screen.dart';
 
 Future<void> main() async {
@@ -29,7 +30,21 @@ class SunIndustryApp extends StatelessWidget {
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
         themeMode: mode,
-        home: const SplashScreen(),
+        home: Builder(
+          builder: (navContext) => SplashScreen(
+            onComplete: () {
+              if (!navContext.mounted) return;
+              Navigator.of(navContext).pushReplacement(
+                PageRouteBuilder(
+                  transitionDuration: const Duration(milliseconds: 220),
+                  pageBuilder: (_, _, _) => const CompanyPickerScreen(),
+                  transitionsBuilder: (_, anim, _, child) =>
+                      FadeTransition(opacity: anim, child: child),
+                ),
+              );
+            },
+          ),
+        ),
       ),
     );
   }

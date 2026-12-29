@@ -1,16 +1,26 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-
-import '../../core/app_theme.dart';
-import '../../models/company.dart';
-import '../../widgets/sun_logo.dart';
-import '../company/company_picker_screen.dart';
 
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({super.key});
+  final VoidCallback onComplete;
+  final bool isReady;
+  final String logoAssetPath;
+  final String primaryWord;
+  final String secondaryWord;
+  final String? tagline;
+  final String? statusText;
+
+  const SplashScreen({
+    super.key,
+    required this.onComplete,
+    this.isReady = true,
+    this.logoAssetPath = 'assets/sun_only.png',
+    this.primaryWord = 'SUN',
+    this.secondaryWord = 'INDUSTRIES',
+    this.tagline = 'Billing & Ledger Suite',
+    this.statusText,
+  });
 
   @override
   State<SplashScreen> createState() => _SplashScreenState();
@@ -18,472 +28,667 @@ class SplashScreen extends StatefulWidget {
 
 class _SplashScreenState extends State<SplashScreen>
     with TickerProviderStateMixin {
-  late final AnimationController _introController;
-  late final AnimationController _ambientController;
-  late final AnimationController _shimmerController;
+  static const double _designWidth = 580.0;
+  static const double _designHeight = 438.0;
 
-  late final Animation<double> _logoScale;
-  late final Animation<double> _logoFade;
-  late final Animation<double> _lineExpand;
-  late final Animation<double> _textFade;
-  late final Animation<Offset> _textSlide;
+  static const double _sunWidth = 540.0;
+  static const double _sunHeight = 334.0;
+  static const double _sunDiskCenterY = 166.0;
+  // Increase if text sits too close to the sun; decrease if a gap remains
+  static const double _textTop = 250.0;
+  static const double _swooshTop = 337.0;
+  static const double _taglineTop = 392.0;
 
-  Timer? _minDurationTimer;
-  bool _minAnimDone = false;
-  bool _dataReady = false;
-  bool _navigated = false;
-  String? _error;
+  late final AnimationController _introCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 4000),
+  );
+  // Slow continuous GPU-only rotation on cached rays texture (0 repaints/frame)
+  late final AnimationController _raySpinCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 26),
+  )..repeat();
+  late final AnimationController _exitCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 380),
+  );
 
-  List<Company> _companies = const [];
-  Map<String, List<FinancialYear>> _fysByCompany = const {};
+  final List<CurvedAnimation> _curves = [];
+
+  late final Animation<double> _exitOpacity;
+  late final Animation<double> _lightOpacity;
+  late final Animation<double> _lightScale;
+  late final Animation<double> _sunOpacity;
+  late final Animation<double> _sunScale;
+  late final Animation<Offset> _sunSlide;
+  late final Animation<double> _swooshReveal;
+  late final Animation<double> _taglineOpacity;
+  late final Animation<Offset> _taglineSlide;
+
+  late final List<Animation<double>> _primaryOpacities;
+  late final List<Animation<Offset>> _primarySlides;
+  late final List<Animation<double>> _secondaryOpacities;
+  late final List<Animation<Offset>> _secondarySlides;
+
+  bool _introDone = false;
+  bool _exiting = false;
+
+  CurvedAnimation _makeCurve(
+    AnimationController parent,
+    double start,
+    double end, [
+    Curve curve = Curves.easeOutCubic,
+  ]) {
+    final s = start.clamp(0.0, 0.99);
+    final e = end.clamp(s + 0.01, 1.0);
+    final anim = CurvedAnimation(
+      parent: parent,
+      curve: Interval(s, e, curve: curve),
+    );
+    _curves.add(anim);
+    return anim;
+  }
+
+  static Color _sampleSunColor(double t) {
+    final c = t.clamp(0.0, 1.0);
+    if (c < 0.5) {
+      return Color.lerp(
+        const Color(0xFFFF3400),
+        const Color(0xFFFF7A00),
+        c * 2.0,
+      )!;
+    }
+    return Color.lerp(
+      const Color(0xFFFF7A00),
+      const Color(0xFFFFD400),
+      (c - 0.5) * 2.0,
+    )!;
+  }
+
+  static List<Color> _sunLetterColors(int index, int total) {
+    if (total <= 1) {
+      return const [Color(0xFFFF3400), Color(0xFFFF7A00), Color(0xFFFFD400)];
+    }
+    final startT = (index / total) * 0.78;
+    final endT = ((index + 1) / total) * 0.78 + 0.22;
+    final midT = (startT + endT) / 2;
+    return [
+      _sampleSunColor(startT),
+      _sampleSunColor(midT),
+      _sampleSunColor(endT),
+    ];
+  }
 
   @override
   void initState() {
     super.initState();
 
-    _introController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1900),
+    final exitCurve = CurvedAnimation(
+      parent: _exitCtrl,
+      curve: Curves.easeInCubic,
     );
-    _ambientController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 24),
-    )..repeat();
-    _shimmerController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1350),
-    )..repeat();
+    _curves.add(exitCurve);
+    _exitOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(exitCurve);
 
-    _logoScale = Tween<double>(begin: 0.78, end: 1.0).animate(
-      CurvedAnimation(
-        parent: _introController,
-        curve: const Interval(0.05, 0.55, curve: Curves.easeOutBack),
-      ),
-    );
-    _logoFade = CurvedAnimation(
-      parent: _introController,
-      curve: const Interval(0.05, 0.42, curve: Curves.easeOut),
-    );
-    _lineExpand = CurvedAnimation(
-      parent: _introController,
-      curve: const Interval(0.42, 0.75, curve: Curves.easeOutCubic),
-    );
-    _textFade = CurvedAnimation(
-      parent: _introController,
-      curve: const Interval(0.48, 0.85, curve: Curves.easeOut),
-    );
-    _textSlide = Tween<Offset>(begin: const Offset(0, 0.25), end: Offset.zero)
-        .animate(
-          CurvedAnimation(
-            parent: _introController,
-            curve: const Interval(0.48, 0.85, curve: Curves.easeOutCubic),
-          ),
-        );
+    final lightCurve = _makeCurve(_introCtrl, 0.0, 0.34, Curves.easeOut);
+    _lightOpacity = lightCurve;
+    _lightScale = Tween<double>(begin: 0.86, end: 1.0).animate(lightCurve);
 
-    _introController.forward();
-    _minDurationTimer = Timer(const Duration(seconds: 5), () {
-      if (!mounted) return;
-      _minAnimDone = true;
-      _tryProceed();
+    final sunCurve = _makeCurve(_introCtrl, 0.0, 0.30);
+    _sunOpacity = sunCurve;
+    _sunScale = Tween<double>(begin: 0.86, end: 1.0).animate(sunCurve);
+    _sunSlide = Tween<Offset>(
+      begin: const Offset(0, 0.06),
+      end: Offset.zero,
+    ).animate(sunCurve);
+
+    final pCount = widget.primaryWord.length;
+    final pStep = pCount > 1 ? math.min(0.068, 0.24 / (pCount - 1)) : 0.0;
+    _primaryOpacities = [];
+    _primarySlides = [];
+    for (int i = 0; i < pCount; i++) {
+      final start = 0.20 + (i * pStep);
+      final c = _makeCurve(_introCtrl, start, start + 0.11);
+      _primaryOpacities.add(c);
+      _primarySlides.add(
+        Tween<Offset>(
+          begin: const Offset(0, 0.14),
+          end: Offset.zero,
+        ).animate(c),
+      );
+    }
+
+    final sCount = widget.secondaryWord.length;
+    final sStep = sCount > 1 ? math.min(0.026, 0.24 / (sCount - 1)) : 0.0;
+    _secondaryOpacities = [];
+    _secondarySlides = [];
+    for (int i = 0; i < sCount; i++) {
+      final start = 0.38 + (i * sStep);
+      final c = _makeCurve(_introCtrl, start, start + 0.10);
+      _secondaryOpacities.add(c);
+      _secondarySlides.add(
+        Tween<Offset>(
+          begin: const Offset(0, 0.16),
+          end: Offset.zero,
+        ).animate(c),
+      );
+    }
+
+    _swooshReveal = _makeCurve(_introCtrl, 0.56, 0.78);
+
+    final taglineCurve = _makeCurve(_introCtrl, 0.68, 0.86, Curves.easeOut);
+    _taglineOpacity = taglineCurve;
+    _taglineSlide = Tween<Offset>(
+      begin: const Offset(0, 0.28),
+      end: Offset.zero,
+    ).animate(taglineCurve);
+
+    _introCtrl.addStatusListener((status) {
+      if (status == AnimationStatus.completed) {
+        _introDone = true;
+        if (widget.isReady) {
+          _startExit();
+        }
+      }
     });
-
-    _preloadFromSupabase();
+    _introCtrl.forward();
   }
 
-  Future<void> _preloadFromSupabase() async {
-    setState(() {
-      _error = null;
-      _dataReady = false;
-    });
-
-    try {
-      final client = Supabase.instance.client;
-      final results = await Future.wait([
-        client.from('companies').select().order('code'),
-        client
-            .from('financial_years')
-            .select()
-            .order('start_date', ascending: false),
-      ]);
-
-      final companies = (results[0] as List)
-          .map((e) => Company.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList();
-
-      final fysMap = <String, List<FinancialYear>>{};
-      for (final row in (results[1] as List)) {
-        final fy = FinancialYear.fromJson(
-          Map<String, dynamic>.from(row as Map),
-        );
-        fysMap.putIfAbsent(fy.companyId, () => []).add(fy);
-      }
-
-      if (!mounted) return;
-      setState(() {
-        _companies = companies;
-        _fysByCompany = fysMap;
-        _dataReady = true;
-      });
-      _tryProceed();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = e.toString());
+  @override
+  void didUpdateWidget(covariant SplashScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isReady && !oldWidget.isReady && _introDone) {
+      _startExit();
     }
   }
 
-  void _tryProceed() {
-    if (_navigated || !_minAnimDone || !_dataReady || !mounted) return;
-    _navigated = true;
-
-    Navigator.of(context).pushReplacement(
-      PageRouteBuilder(
-        transitionDuration: const Duration(milliseconds: 480),
-        pageBuilder: (_, _, _) => CompanyPickerScreen(
-          initialCompanies: _companies,
-          initialFysByCompany: _fysByCompany,
-        ),
-        transitionsBuilder: (_, animation, _, child) {
-          final curved = CurvedAnimation(
-            parent: animation,
-            curve: Curves.easeOutCubic,
-          );
-          return FadeTransition(
-            opacity: curved,
-            child: ScaleTransition(
-              scale: Tween<double>(begin: 0.985, end: 1.0).animate(curved),
-              child: child,
-            ),
-          );
-        },
-      ),
-    );
+  void _startExit() {
+    if (_exiting || !mounted) return;
+    _exiting = true;
+    _exitCtrl.forward().whenComplete(() {
+      if (mounted) widget.onComplete();
+    });
   }
 
   @override
   void dispose() {
-    _minDurationTimer?.cancel();
-    _introController.dispose();
-    _ambientController.dispose();
-    _shimmerController.dispose();
+    for (final c in _curves) {
+      c.dispose();
+    }
+    _introCtrl.dispose();
+    _raySpinCtrl.dispose();
+    _exitCtrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final size = MediaQuery.sizeOf(context);
-    final isCompact = size.width < 600;
-    final logoHeight = isCompact ? 96.0 : 126.0;
+    final bg = isDark ? const Color(0xFF121316) : const Color(0xFFFFFDF9);
+    final industriesColor = isDark
+        ? const Color(0xFFF2F3F5)
+        : const Color(0xFF1E1F22);
+    final mutedColor = isDark
+        ? const Color(0xFFAEB4C0)
+        : const Color(0xFF5A5F69);
+
+    final primaryChars = widget.primaryWord.split('');
+    final secondaryChars = widget.secondaryWord.split('');
+    final subtitleText = widget.statusText ?? widget.tagline;
+
+    const sunStyle = TextStyle(
+      fontSize: 82,
+      fontWeight: FontWeight.w900,
+      height: 1.0,
+      letterSpacing: 0,
+      color: Colors.white,
+    );
+
+    final industriesStyle = TextStyle(
+      fontSize: 51,
+      fontWeight: FontWeight.w800,
+      height: 1.0,
+      letterSpacing: 0.4,
+      color: industriesColor,
+    );
 
     return Scaffold(
-      body: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            center: const Alignment(0, -0.1),
-            radius: 1.15,
-            colors: isDark
-                ? const [Color(0xFF2B1410), Color(0xFF171211), AppColors.darkBg]
-                : const [
-                    Color(0xFFFFFFFF),
-                    Color(0xFFFFF3ED),
-                    Color(0xFFFBE6DC),
-                  ],
-          ),
-        ),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            // Rotating crimson-orange sunburst & pulse rings
-            Positioned.fill(
-              child: IgnorePointer(
-                child: AnimatedBuilder(
-                  animation: Listenable.merge([
-                    _ambientController,
-                    _shimmerController,
-                    _introController,
-                  ]),
-                  builder: (_, _) => CustomPaint(
-                    painter: _SunburstPainter(
-                      rotation: _ambientController.value * 2 * math.pi,
-                      pulse: _shimmerController.value,
-                      reveal: _logoFade.value,
-                      isDark: isDark,
+      backgroundColor: bg,
+      body: FadeTransition(
+        opacity: _exitOpacity,
+        child: LayoutBuilder(
+          builder: (_, constraints) {
+            final maxW = math.max(240.0, constraints.maxWidth - 48);
+            final maxH = math.max(240.0, constraints.maxHeight - 48);
+            final scale = math
+                .min(1.25, math.min(maxW / _designWidth, maxH / _designHeight))
+                .clamp(0.48, 1.25);
+
+            final scaledW = _designWidth * scale;
+            final scaledH = _designHeight * scale;
+            final diskCenterX = constraints.maxWidth / 2;
+            final diskCenterY =
+                constraints.maxHeight / 2 +
+                (_sunDiskCenterY - (_designHeight / 2)) * scale;
+
+            final raySize =
+                (math.max(constraints.maxWidth, constraints.maxHeight) * 0.88)
+                    .clamp(680.0, 1280.0);
+            final coreSize = (460.0 * scale).clamp(280.0, 620.0);
+
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // 1. Cached rotating SweepGradient sun rays (zero blur)
+                Positioned(
+                  left: diskCenterX - raySize / 2,
+                  top: diskCenterY - raySize / 2,
+                  width: raySize,
+                  height: raySize,
+                  child: IgnorePointer(
+                    child: FadeTransition(
+                      opacity: _lightOpacity,
+                      child: ScaleTransition(
+                        scale: _lightScale,
+                        child: RotationTransition(
+                          turns: _raySpinCtrl,
+                          child: RepaintBoundary(
+                            child: CustomPaint(
+                              painter: _SunRaysPainter(isDark: isDark),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-            // Foreground emblem & progress block
-            SafeArea(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 460),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 28),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        FadeTransition(
-                          opacity: _logoFade,
-                          child: ScaleTransition(
-                            scale: _logoScale,
-                            child: SunLogo(
-                              height: logoHeight,
-                              padding: isCompact ? 14 : 20,
-                              borderRadius: 24,
-                              elevated: true,
-                            ),
-                          ),
+
+                // 2. Stationary radial feather mask melting rays cleanly into bg
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: _RaysFadeMaskPainter(
+                          bg: bg,
+                          center: Offset(diskCenterX, diskCenterY),
+                          radius: raySize / 2,
                         ),
-                        const SizedBox(height: 26),
-                        // Expanding gradient accent underline
-                        AnimatedBuilder(
-                          animation: _lineExpand,
-                          builder: (_, _) => FractionallySizedBox(
-                            widthFactor: 0.48 * _lineExpand.value,
-                            child: Container(
-                              height: 3.5,
-                              decoration: BoxDecoration(
-                                gradient: AppColors.brandGradient,
-                                borderRadius: BorderRadius.circular(99),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        FadeTransition(
-                          opacity: _textFade,
-                          child: SlideTransition(
-                            position: _textSlide,
-                            child: Column(
-                              children: [
-                                Text(
-                                  'BILLING & LEDGER SUITE',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: isCompact ? 12 : 13,
-                                    letterSpacing: 3.2,
-                                    fontWeight: FontWeight.w800,
-                                    color: isDark
-                                        ? AppColors.emberOrange
-                                        : AppColors.crimson,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  'Electrical Goods Wholesale · Gujarat & Mumbai',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: isDark
-                                        ? AppColors.mutedDark
-                                        : AppColors.mutedLight,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 38),
-                        if (_error == null) ...[
-                          _ShimmerProgressBar(
-                            controller: _shimmerController,
-                            isDark: isDark,
-                          ),
-                          const SizedBox(height: 12),
-                          FadeTransition(
-                            opacity: _textFade,
-                            child: Text(
-                              _dataReady
-                                  ? 'Opening workspace...'
-                                  : 'Connecting to cloud database...',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: isDark
-                                    ? AppColors.mutedDark
-                                    : AppColors.mutedLight,
-                              ),
-                            ),
-                          ),
-                        ] else
-                          _ErrorRetryCard(
-                            message: _error!,
-                            onRetry: _preloadFromSupabase,
-                          ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
-class _ShimmerProgressBar extends StatelessWidget {
-  final AnimationController controller;
-  final bool isDark;
-
-  const _ShimmerProgressBar({required this.controller, required this.isDark});
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(99),
-      child: SizedBox(
-        width: 220,
-        height: 5,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ColoredBox(
-              color: isDark ? AppColors.darkBorder : const Color(0xFFEEDAD2),
-            ),
-            AnimatedBuilder(
-              animation: controller,
-              builder: (_, _) {
-                final x = -1.0 + (controller.value * 2.2);
-                return FractionallySizedBox(
-                  alignment: Alignment(x, 0),
-                  widthFactor: 0.42,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: AppColors.brandGradient,
-                      borderRadius: BorderRadius.circular(99),
+                // 3. Cached golden solar core behind the spiral disk
+                Positioned(
+                  left: diskCenterX - coreSize / 2,
+                  top: diskCenterY - coreSize / 2,
+                  width: coreSize,
+                  height: coreSize,
+                  child: IgnorePointer(
+                    child: FadeTransition(
+                      opacity: _lightOpacity,
+                      child: ScaleTransition(
+                        scale: _lightScale,
+                        child: RepaintBoundary(
+                          child: CustomPaint(
+                            painter: _SolarCorePainter(isDark: isDark),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                );
-              },
-            ),
-          ],
+                ),
+
+                // 4. Dominant centered logo lockup
+                Center(
+                  child: SizedBox(
+                    width: scaledW,
+                    height: scaledH,
+                    child: FittedBox(
+                      fit: BoxFit.contain,
+                      child: SizedBox(
+                        width: _designWidth,
+                        height: _designHeight,
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            // Sun emblem
+                            Positioned(
+                              top: 0,
+                              left: (_designWidth - _sunWidth) / 2,
+                              width: _sunWidth,
+                              height: _sunHeight,
+                              child: FadeTransition(
+                                opacity: _sunOpacity,
+                                child: SlideTransition(
+                                  position: _sunSlide,
+                                  child: ScaleTransition(
+                                    scale: _sunScale,
+                                    child: RepaintBoundary(
+                                      child: Image.asset(
+                                        widget.logoAssetPath,
+                                        width: _sunWidth,
+                                        height: _sunHeight,
+                                        cacheWidth: 1080,
+                                        fit: BoxFit.contain,
+                                        alignment: Alignment.bottomCenter,
+                                        filterQuality: FilterQuality.medium,
+                                        errorBuilder: (_, _, _) => const Icon(
+                                          Icons.wb_sunny_rounded,
+                                          size: 120,
+                                          color: Color(0xFFFF6D00),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                            // Letter-by-letter "SUN INDUSTRIES" (each letter cached once)
+                            Positioned(
+                              top: _textTop,
+                              left: 10,
+                              right: 10,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.baseline,
+                                  textBaseline: TextBaseline.alphabetic,
+                                  children: [
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: List.generate(
+                                        primaryChars.length,
+                                        (i) {
+                                          final rightGap =
+                                              i == primaryChars.length - 1
+                                              ? 0.0
+                                              : 2.0;
+                                          return FadeTransition(
+                                            opacity: _primaryOpacities[i],
+                                            child: SlideTransition(
+                                              position: _primarySlides[i],
+                                              child: RepaintBoundary(
+                                                child: ShaderMask(
+                                                  blendMode: BlendMode.srcIn,
+                                                  shaderCallback: (bounds) =>
+                                                      LinearGradient(
+                                                        begin: Alignment
+                                                            .bottomLeft,
+                                                        end: Alignment.topRight,
+                                                        colors:
+                                                            _sunLetterColors(
+                                                              i,
+                                                              primaryChars
+                                                                  .length,
+                                                            ),
+                                                        stops: const [
+                                                          0.0,
+                                                          0.5,
+                                                          1.0,
+                                                        ],
+                                                      ).createShader(bounds),
+                                                  child: Padding(
+                                                    padding: EdgeInsets.only(
+                                                      top: 14,
+                                                      bottom: 14,
+                                                      right: rightGap,
+                                                    ),
+                                                    child: Text(
+                                                      primaryChars[i],
+                                                      style: sunStyle,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                    const SizedBox(width: 22),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: List.generate(
+                                        secondaryChars.length,
+                                        (i) {
+                                          final rightGap =
+                                              i == secondaryChars.length - 1
+                                              ? 0.0
+                                              : 1.4;
+                                          return FadeTransition(
+                                            opacity: _secondaryOpacities[i],
+                                            child: SlideTransition(
+                                              position: _secondarySlides[i],
+                                              child: Padding(
+                                                padding: EdgeInsets.only(
+                                                  top: 14,
+                                                  bottom: 14,
+                                                  right: rightGap,
+                                                ),
+                                                child: Text(
+                                                  secondaryChars[i],
+                                                  style: industriesStyle,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+
+                            // Cached swoosh revealed left-to-right via ClipRect only
+                            Positioned(
+                              top: _swooshTop,
+                              left: (_designWidth - 546) / 2,
+                              width: 546,
+                              height: 34,
+                              child: AnimatedBuilder(
+                                animation: _swooshReveal,
+                                child: const RepaintBoundary(
+                                  child: CustomPaint(
+                                    size: Size(546, 34),
+                                    painter: _SunSwooshPainter(),
+                                  ),
+                                ),
+                                builder: (_, child) => Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: ClipRect(
+                                    child: Align(
+                                      alignment: Alignment.centerLeft,
+                                      widthFactor: _swooshReveal.value.clamp(
+                                        0.0,
+                                        1.0,
+                                      ),
+                                      child: child,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                            // Subtitle fade-in below logo lockup
+                            if (subtitleText != null)
+                              Positioned(
+                                top: _taglineTop,
+                                left: 0,
+                                right: 0,
+                                child: FadeTransition(
+                                  opacity: _taglineOpacity,
+                                  child: SlideTransition(
+                                    position: _taglineSlide,
+                                    child: Text(
+                                      subtitleText,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 19,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: 2.4,
+                                        color: mutedColor,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
   }
 }
 
-class _ErrorRetryCard extends StatelessWidget {
-  final String message;
-  final VoidCallback onRetry;
-
-  const _ErrorRetryCard({required this.message, required this.onRetry});
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          children: [
-            const Text(
-              'Could not reach Supabase',
-              style: TextStyle(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            SelectableText(
-              message,
-              maxLines: 3,
-              style: const TextStyle(fontSize: 11.5),
-            ),
-            const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: onRetry,
-              icon: const Icon(Icons.refresh, size: 18),
-              label: const Text('Retry Connection'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SunburstPainter extends CustomPainter {
-  final double rotation;
-  final double pulse;
-  final double reveal;
+class _SunRaysPainter extends CustomPainter {
   final bool isDark;
 
-  _SunburstPainter({
-    required this.rotation,
-    required this.pulse,
-    required this.reveal,
-    required this.isDark,
+  const _SunRaysPainter({required this.isDark});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide / 2;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+
+    const rayCount = 12;
+    final colors = <Color>[];
+    final stops = <double>[];
+    final strongAlpha = isDark ? 0.24 : 0.26;
+    final softAlpha = isDark ? 0.13 : 0.15;
+
+    for (int i = 0; i < rayCount; i++) {
+      final peak = i.isEven ? strongAlpha : softAlpha;
+      colors.addAll([
+        Colors.transparent,
+        const Color(0xFFFFB300).withValues(alpha: peak),
+      ]);
+      stops.addAll([i / rayCount, (i + 0.5) / rayCount]);
+    }
+    colors.add(Colors.transparent);
+    stops.add(1.0);
+
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..shader = SweepGradient(
+          colors: colors,
+          stops: stops,
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SunRaysPainter oldDelegate) =>
+      oldDelegate.isDark != isDark;
+}
+
+class _RaysFadeMaskPainter extends CustomPainter {
+  final Color bg;
+  final Offset center;
+  final double radius;
+
+  const _RaysFadeMaskPainter({
+    required this.bg,
+    required this.center,
+    required this.radius,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height * 0.45);
-    final baseRadius = math.min(size.width, size.height) * 0.32;
-
-    // 1. Expanding ambient rings
-    for (int i = 0; i < 2; i++) {
-      final t = (pulse + i * 0.5) % 1.0;
-      final r = baseRadius * (0.65 + t * 0.85);
-      final alpha = (1.0 - t) * reveal * (isDark ? 0.20 : 0.14);
-      final ringPaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..color = (i.isEven ? AppColors.vermilion : AppColors.solarOrange)
-            .withValues(alpha: alpha);
-      canvas.drawCircle(center, r, ringPaint);
-    }
-
-    // 2. Rotating tapered sun rays (mirrors the logo's ray geometry)
-    canvas.save();
-    canvas.translate(center.dx, center.dy);
-    canvas.rotate(rotation);
-
-    const rayCount = 16;
-    final innerR = baseRadius * 0.58;
-    final outerR = baseRadius * 1.42;
-
-    for (int i = 0; i < rayCount; i++) {
-      final angle = (2 * math.pi / rayCount) * i;
-      final isMajor = i.isEven;
-      final length = isMajor ? outerR : outerR * 0.84;
-      final halfWidth = isMajor ? 0.055 : 0.036;
-
-      final p1 = Offset(
-        math.cos(angle - halfWidth) * innerR,
-        math.sin(angle - halfWidth) * innerR,
-      );
-      final p2 = Offset(
-        math.cos(angle + halfWidth) * innerR,
-        math.sin(angle + halfWidth) * innerR,
-      );
-      final tip = Offset(math.cos(angle) * length, math.sin(angle) * length);
-
-      final path = Path()
-        ..moveTo(p1.dx, p1.dy)
-        ..lineTo(tip.dx, tip.dy)
-        ..lineTo(p2.dx, p2.dy)
-        ..close();
-
-      final rayAlpha =
-          reveal * (isDark ? (isMajor ? 0.12 : 0.07) : (isMajor ? 0.09 : 0.05));
-      final paint = Paint()
+    final rect = Rect.fromCircle(center: center, radius: radius);
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
         ..shader = RadialGradient(
-          colors: [
-            AppColors.crimson.withValues(alpha: rayAlpha),
-            AppColors.solarOrange.withValues(alpha: 0.0),
-          ],
-        ).createShader(Rect.fromCircle(center: Offset.zero, radius: length));
-
-      canvas.drawPath(path, paint);
-    }
-
-    canvas.restore();
+          colors: [bg.withValues(alpha: 0.0), bg.withValues(alpha: 0.30), bg],
+          stops: const [0.0, 0.52, 0.96],
+        ).createShader(rect),
+    );
   }
 
   @override
-  bool shouldRepaint(covariant _SunburstPainter oldDelegate) =>
-      oldDelegate.rotation != rotation ||
-      oldDelegate.pulse != pulse ||
-      oldDelegate.reveal != reveal ||
+  bool shouldRepaint(covariant _RaysFadeMaskPainter oldDelegate) =>
+      oldDelegate.bg != bg ||
+      oldDelegate.center != center ||
+      oldDelegate.radius != radius;
+}
+
+class _SolarCorePainter extends CustomPainter {
+  final bool isDark;
+
+  const _SolarCorePainter({required this.isDark});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide / 2;
+
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [
+            (isDark ? const Color(0xFFFFD54F) : const Color(0xFFFFF3A1))
+                .withValues(alpha: isDark ? 0.34 : 0.62),
+            const Color(0xFFFFA726).withValues(alpha: isDark ? 0.16 : 0.24),
+            Colors.transparent,
+          ],
+          stops: const [0.0, 0.48, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: radius)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SolarCorePainter oldDelegate) =>
       oldDelegate.isDark != isDark;
+}
+
+class _SunSwooshPainter extends CustomPainter {
+  const _SunSwooshPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    final path = Path()
+      ..moveTo(0, h * 0.94)
+      ..cubicTo(w * 0.24, h * 0.12, w * 0.62, h * 0.02, w, h * 0.66)
+      ..cubicTo(w * 0.62, h * 0.24, w * 0.24, h * 0.68, 0, h * 0.94)
+      ..close();
+
+    final paint = Paint()
+      ..style = PaintingStyle.fill
+      ..shader = const LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [
+          Color(0xFFFF3A00),
+          Color(0xFFFF7A00),
+          Color(0xFFFFC400),
+          Color(0xFFFFDE00),
+        ],
+        stops: [0.0, 0.36, 0.72, 1.0],
+      ).createShader(Rect.fromLTWH(0, 0, w, h));
+
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SunSwooshPainter oldDelegate) => false;
 }

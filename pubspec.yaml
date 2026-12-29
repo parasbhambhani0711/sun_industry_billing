@@ -28,6 +28,7 @@ flutter:
   assets:
     - assets/logo.png
     - assets/whatsapp.png
+    - assets/sun_only.png
 
 
 flutter_launcher_icons:
